@@ -42,7 +42,9 @@ from webkitcorepy.task_pool import TaskPool
 from webkitcorepy.timer import Timer
 from webkitcorepy.terminal import Terminal
 from webkitcorepy.environment import Environment
-from webkitcorepy.credentials import add_security_key, credentials, credential_username, delete_credentials, remove_security_keys
+from webkitcorepy.credentials import (
+    add_security_key, credentials, credential_username, delete_credentials, remove_security_keys, serve_credential_agent,
+)
 from webkitcorepy.security_key import SecurityKeyError
 from webkitcorepy.measure_time import MeasureTime
 from webkitcorepy.nested_fuzzy_dict import NestedFuzzyDict
@@ -54,7 +56,7 @@ from webkitcorepy.filtered_call import filtered_call
 from webkitcorepy.partial_proxy import PartialProxy
 from webkitcorepy.config import Config
 
-version = Version(1, 0, 14)
+version = Version(1, 0, 15)
 
 from webkitcorepy.autoinstall import Package, AutoInstall
 
@@ -136,6 +138,7 @@ __all__ = [
     'name',
     'remove_security_keys',
     'run',
+    'serve_credential_agent',
     'unicode',
     'version',
 ]

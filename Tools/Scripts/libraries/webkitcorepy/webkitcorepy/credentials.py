@@ -28,6 +28,7 @@ import sys
 from typing import Callable, Literal, NoReturn, TypeVar, Union, overload
 
 from webkitcorepy import Environment, Terminal, string_utils
+from webkitcorepy.credential_agent import CredentialAgent
 from webkitcorepy.credential_cache import GitCredentialCache
 from webkitcorepy.credential_stores import KeyringStore, ProtectedKeychainStore, Store
 from webkitcorepy.macos_keychain import HelperKeychain, KeychainError
@@ -67,12 +68,31 @@ def _store() -> Store | None:
     return _store_instance[0]
 
 
+def _reads_cache() -> bool:
+    # Only ProtectedKeychainStore and the credential agent put credentials in git's credential-cache.
+    return sys.platform == 'darwin' or CredentialAgent.available()
+
+
 def _cached(url: str) -> tuple[str, str] | None:
-    # Only ProtectedKeychainStore puts credentials in git's credential-cache. Reading them doesn't need the
-    # store, so check before _store(), which starts xcode-select and the keychain helper.
-    if sys.platform != 'darwin':
+    # Reading the cache doesn't need the store, so check before _store(), which starts xcode-select and the keychain helper.
+    if not _reads_cache():
         return None
     return GitCredentialCache.get(url)
+
+
+def _forwarded(url: str) -> tuple[str, str] | None:
+    """Credentials from the Mac the user SSHed in from, which come before this machine's own (see CredentialAgent)."""
+    found = CredentialAgent.get(url)
+    if found:
+        GitCredentialCache.store(url, *found)
+    return found
+
+
+def _uncache(store: Store | None, url: str) -> None:
+    if store:
+        store.uncache(url)
+    if not isinstance(store, ProtectedKeychainStore) and _reads_cache():
+        GitCredentialCache.erase(url)
 
 
 def _read(store: Store, read: Callable[[], T]) -> T | None:
@@ -137,14 +157,14 @@ def credentials(
         _cache[name] = (username, key)
         return username, key
 
-    cached = None if ignore_entry else _cached(url)
+    cached = None if ignore_entry else (_cached(url) or _forwarded(url))
     if cached and not validate_existing_credentials:
         _cache[name] = cached
         return cached
 
     store = _store()
-    if store and ignore_entry:
-        store.uncache(url)
+    if ignore_entry:
+        _uncache(store, url)
 
     username_prompted = False
     key_prompted = False
@@ -198,8 +218,7 @@ def credentials(
             _cache[name] = (username, key)
             break
 
-        if store:
-            store.uncache(url)
+        _uncache(store, url)
         username = None
         key = None
         from_store = False
@@ -251,6 +270,9 @@ def credential_username(url: str, name: str | None = None) -> str | None:
     cached = _cached(url)
     if cached:
         return cached[0]
+    username = CredentialAgent.username(url)
+    if username:
+        return username
     store = _store()
     if not store:
         return None
@@ -279,7 +301,7 @@ def delete_credentials(url: str, name: str | None = None) -> None:
 def _protected_store() -> ProtectedKeychainStore:
     store = _store()
     if not isinstance(store, ProtectedKeychainStore):
-        raise SecurityKeyError("Security keys need the macOS data-protection keychain, which isn't available")
+        raise SecurityKeyError("This needs the macOS data-protection keychain, which isn't available")
     return store
 
 
@@ -290,3 +312,8 @@ def add_security_key() -> None:
 
 def remove_security_keys() -> None:
     _protected_store().remove_security_keys()
+
+
+def serve_credential_agent() -> None:
+    """Answer one request from a machine the user SSHed into, on the connection launchd accepted (see CredentialAgent)."""
+    CredentialAgent.serve_launchd(_protected_store)

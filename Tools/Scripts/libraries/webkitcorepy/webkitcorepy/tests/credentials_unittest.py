@@ -112,9 +112,12 @@ class CredentialsTest(unittest.TestCase):
     def setUp(self):
         self.store = None
         self.cached = None  # What git's credential-cache holds.
+        self.forwarded = None  # What the Mac the user SSHed in from would send.
         # webkitcorepy.credentials is also the name of the function the package exports.
         module = importlib.import_module('webkitcorepy.credentials')
-        for name, value in (('_store', lambda: self.store), ('_cached', lambda url: self.cached)):
+        for name, value in (
+            ('_store', lambda: self.store), ('_cached', lambda url: self.cached), ('_forwarded', lambda url: self.forwarded),
+        ):
             patcher = patch.object(module, name, new=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -143,6 +146,26 @@ class CredentialsTest(unittest.TestCase):
             self.assertEqual(('user', 'key'), credentials(URL, required=False))
             self.assertEqual(('user', 'key'), credentials(URL, required=False))
         self.assertEqual([('username', True), ('get', 'user'), ('cache', 'user', 'key')], self.store.calls)
+
+    def test_forwarded(self):
+        self.forwarded = ('user', 'forwarded-key')
+        self.store = FakeStore(username='user', key='key')
+        with mocks.Environment():
+            self.assertEqual(('user', 'forwarded-key'), credentials(URL, required=False))
+        self.assertEqual([], self.store.calls)
+
+    def test_cached_before_forwarded(self):
+        self.cached = ('user', 'key')
+        self.forwarded = ('user', 'forwarded-key')
+        with mocks.Environment():
+            self.assertEqual(('user', 'key'), credentials(URL, required=False))
+
+    def test_username_from_agent(self):
+        self.store = FakeStore(username='user')
+        module = importlib.import_module('webkitcorepy.credential_agent')
+        with mocks.Environment(), patch.object(module.CredentialAgent, 'username', return_value='agent-user'):
+            self.assertEqual('agent-user', credential_username(URL))
+        self.assertEqual([], self.store.calls)
 
     def test_environment(self):
         self.store = FakeStore(username='user', key='key')

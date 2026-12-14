@@ -211,6 +211,15 @@ class ProtectedKeychainStore(Store):
                 self.cache(service[len(self.PREFIX):], account, value)
         return result
 
+    def read(self, url: str, username: str, prompt: str) -> str | None:
+        """Decrypt one key, caching nothing, so that every read needs the user. Unlocking asks them to `prompt`."""
+        sealed = {(service, account): data for service, account, data in self.helper.items(self.LABEL)}
+        data = sealed.get((self.service(url), username))
+        if data is None:
+            return None
+        data_key = self._unlock_data_key(prompt)
+        return self.open(data_key, self.service(url), username, data) if data_key else None
+
     def set(self, url: str, username: str, key: str) -> None:
         data_key = self._unlock() or self._create_data_key()
         self.helper.delete(self.service(url))
@@ -264,17 +273,22 @@ class ProtectedKeychainStore(Store):
 
     def _unlock(self) -> bytes | None:
         if self._data_key is None:
-            records = self.security_keys()
-            # Prefer Touch ID, whose dialog also falls back to an Apple Watch or the password.
-            if records and not self.biometry_available():
-                indicator = _TouchIndicator(lambda touch: 'Touch your security key to {}'.format(self.UNLOCK_PROMPT))
-                try:
-                    self._data_key = self.security_key.unlock(records, prompt=indicator.prompt, received=indicator.received)
-                finally:
-                    indicator.finish()
-        if self._data_key is None:
-            self._data_key = self.helper.get(self.DATA_KEY_SERVICE, self.DATA_KEY_ACCOUNT, prompt=self.UNLOCK_PROMPT)
+            self._data_key = self._unlock_data_key(self.UNLOCK_PROMPT)
         return self._data_key
+
+    def _unlock_data_key(self, prompt: str) -> bytes | None:
+        """Ask the user to unlock the data key, even if this process already has."""
+        records = self.security_keys()
+        # Prefer Touch ID, whose dialog also falls back to an Apple Watch or the password.
+        if records and not self.biometry_available():
+            indicator = _TouchIndicator(lambda touch: 'Touch your security key to {}'.format(prompt))
+            try:
+                data_key = self.security_key.unlock(records, prompt=indicator.prompt, received=indicator.received)
+            finally:
+                indicator.finish()
+            if data_key is not None:
+                return data_key
+        return self.helper.get(self.DATA_KEY_SERVICE, self.DATA_KEY_ACCOUNT, prompt=prompt)
 
     def _create_data_key(self) -> bytes:
         # Only called once unlocking found no data key, which doesn't prompt. Never replace an existing
