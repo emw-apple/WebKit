@@ -21,11 +21,13 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import os
+import subprocess
 import sys
 
 from .command import Command
 import webkitcorepy
 from webkitcorepy import arguments
+from webkitcorepy.credential_agent import CredentialAgent
 from webkitcorepy.macos_keychain import KeychainError
 from webkitscmpy import local
 
@@ -49,9 +51,59 @@ class Credentials(Command):
             '--remove-security-keys', dest='remove_security_keys', action='store_true', default=False,
             help='Stop letting security keys unlock your credentials (macOS)',
         )
+        parser.add_argument(
+            '--install-agent', dest='install_agent', action='store_true', default=False,
+            help='Lend your credentials to machines you SSH into, asking you to approve each request (macOS)',
+        )
+        parser.add_argument(
+            '--uninstall-agent', dest='uninstall_agent', action='store_true', default=False,
+            help='Stop lending your credentials to machines you SSH into (macOS)',
+        )
+        parser.add_argument(
+            '--serve', dest='serve', action='store_true', default=False,
+            help='Answer a request from a machine you SSHed into, on the connection launchd passes as stdin',
+        )
+
+    @classmethod
+    def install_agent(cls, repository):
+        if sys.platform != 'darwin':
+            sys.stderr.write('Lending credentials to machines you SSH into needs macOS\n')
+            return 1
+        try:
+            CredentialAgent.install(
+                [sys.executable, os.path.abspath(sys.argv[0]), 'credentials', '--serve'],
+                working_directory=getattr(repository, 'root_path', None) or os.getcwd(),
+            )
+        except subprocess.CalledProcessError as error:
+            sys.stderr.write('Failed to start the credential agent: {}\n'.format((error.stderr or b'').decode('utf-8', errors='replace').strip() or error))
+            return 1
+        print(
+            'Machines you SSH into can now ask for your credentials, and you approve each request here.\n'
+            'To forward the agent to some, add this to ~/.ssh/config:\n\n'
+            '    Host <remote> ...\n'
+            '        RemoteForward {remote} {local}\n\n'
+            "If a connection drops, sshd won't forward the agent again until its socket is removed, which\n"
+            'the remote tools do the next time they need credentials. To avoid that, set StreamLocalBindUnlink\n'
+            "to 'yes' in the remote machine's sshd_config.".format(
+                # %r is ssh's token for the remote user, and %d for the local home directory.
+                remote=CredentialAgent.REMOTE_SOCKET.format(user='%r'), local=CredentialAgent.LOCAL_SOCKET.replace('~', '%d', 1),
+            ),
+        )
+        return 0
 
     @classmethod
     def main(cls, args, repository, **kwargs):
+        if getattr(args, 'serve', False):
+            webkitcorepy.serve_credential_agent()
+            return 0
+        if getattr(args, 'uninstall_agent', False):
+            if sys.platform == 'darwin':
+                CredentialAgent.uninstall()
+            print('Machines you SSH into can no longer ask for your credentials')
+            return 0
+        if getattr(args, 'install_agent', False):
+            return cls.install_agent(repository)
+
         if getattr(args, 'add_security_key', False) or getattr(args, 'remove_security_keys', False):
             try:
                 if args.remove_security_keys:

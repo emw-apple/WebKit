@@ -156,6 +156,10 @@ class ProtectedKeychainStore(Store):
     SECURITY_KEY_SERVICE = 'org.webkit.webkitcorepy.security-key'
     SECURITY_KEY_LABEL = 'org.webkit.webkitcorepy security key'
     UNLOCK_PROMPT = 'unlock the credentials used by WebKit tools'
+    # How unlocking asks for the user.
+    SECURITY_KEY = 'security-key'
+    BIOMETRY = 'biometry'
+    PASSWORD = 'password'
     VERSION = b'\x01'
     NONCE_SIZE = 12
 
@@ -211,13 +215,14 @@ class ProtectedKeychainStore(Store):
                 self.cache(service[len(self.PREFIX):], account, value)
         return result
 
-    def read(self, url: str, username: str, prompt: str) -> str | None:
-        """Decrypt one key, caching nothing, so that every read needs the user. Unlocking asks them to `prompt`."""
+    def read(self, url: str, username: str, prompt: str, waiting: Callable[[str], None] | None = None) -> str | None:
+        """Decrypt one key, caching nothing, so that every read needs the user. Unlocking asks them to `prompt`,
+        and tells `waiting` how: SECURITY_KEY, BIOMETRY, or PASSWORD (which also takes an Apple Watch)."""
         sealed = {(service, account): data for service, account, data in self.helper.items(self.LABEL)}
         data = sealed.get((self.service(url), username))
         if data is None:
             return None
-        data_key = self._unlock_data_key(prompt)
+        data_key = self._unlock_data_key(prompt, waiting)
         return self.open(data_key, self.service(url), username, data) if data_key else None
 
     def set(self, url: str, username: str, key: str) -> None:
@@ -276,18 +281,28 @@ class ProtectedKeychainStore(Store):
             self._data_key = self._unlock_data_key(self.UNLOCK_PROMPT)
         return self._data_key
 
-    def _unlock_data_key(self, prompt: str) -> bytes | None:
+    def _unlock_data_key(self, prompt: str, waiting: Callable[[str], None] | None = None) -> bytes | None:
         """Ask the user to unlock the data key, even if this process already has."""
         records = self.security_keys()
+        # Only check for biometry when it matters, since it starts LocalAuthentication.
+        biometry = self.biometry_available() if records or waiting else True
         # Prefer Touch ID, whose dialog also falls back to an Apple Watch or the password.
-        if records and not self.biometry_available():
+        if records and not biometry:
             indicator = _TouchIndicator(lambda touch: 'Touch your security key to {}'.format(prompt))
+
+            def touch() -> None:
+                if waiting:
+                    waiting(self.SECURITY_KEY)
+                indicator.prompt()
+
             try:
-                data_key = self.security_key.unlock(records, prompt=indicator.prompt, received=indicator.received)
+                data_key = self.security_key.unlock(records, prompt=touch, received=indicator.received)
             finally:
                 indicator.finish()
             if data_key is not None:
                 return data_key
+        if waiting:
+            waiting(self.BIOMETRY if biometry else self.PASSWORD)
         return self.helper.get(self.DATA_KEY_SERVICE, self.DATA_KEY_ACCOUNT, prompt=prompt)
 
     def _create_data_key(self) -> bytes:

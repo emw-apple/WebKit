@@ -48,13 +48,14 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Callable
+from typing import Callable, Iterator
 from urllib.parse import urlparse
 
 from webkitcorepy.credential_stores import ProtectedKeychainStore
 from webkitcorepy.environment import Environment
 from webkitcorepy.macos_keychain import KeychainError
 from webkitcorepy.security_key import SecurityKeyError
+from webkitcorepy.terminal import Terminal
 
 log = logging.getLogger(__name__)
 
@@ -103,33 +104,37 @@ class CredentialAgent(object):
         return (''.join('{}={}\n'.format(key, value) for key, value in fields.items()) + '\n').encode('utf-8')
 
     @classmethod
-    def decode(cls, data: bytes) -> dict[str, str]:
-        """The last message in `data`. Under launchd, the server's output goes to the connection until it
-        redirects it, so whatever it printed while starting, like AutoInstall's progress, comes first."""
-        messages = [
-            dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
-            for block in data.decode('utf-8', errors='replace').split('\n\n')
-        ]
-        return next((message for message in reversed(messages) if message.get('version')), {})
+    def parse(cls, block: bytes) -> dict[str, str]:
+        return dict(line.split('=', 1) for line in block.decode('utf-8', errors='replace').splitlines() if '=' in line)
 
     @classmethod
-    def receive(cls, connection: socket.socket, whole: bool = False) -> bytes:
-        """One message, or with `whole`, everything until the other end closes the connection."""
+    def messages(cls, connection: socket.socket) -> Iterator[dict[str, str]]:
+        """Each message from the other end, until it closes the connection. Under launchd, the server's output
+        goes to the connection until it redirects it, so this skips whatever it printed while starting, like
+        AutoInstall's progress, which has no version."""
         data = b''
-        while (whole or b'\n\n' not in data) and len(data) < cls.MAX_MESSAGE:
+        while True:
+            while b'\n\n' in data:
+                block, data = data.split(b'\n\n', 1)
+                message = cls.parse(block)
+                if message.get('version'):
+                    yield message
+            if len(data) > cls.MAX_MESSAGE:
+                return
             chunk = connection.recv(4096)
             if not chunk:
-                break
+                return
             data += chunk
-        return data
 
     @classmethod
-    def request(cls, waiting: str | None = None, **fields: str) -> dict[str, str]:
-        """The agent's response, or nothing if no agent is listening. Tells the user `waiting` once one is."""
+    def request(cls, waiting: Callable[[dict[str, str]], None] | None = None, **fields: str) -> dict[str, str]:
+        """The agent's response, or nothing if no agent is listening. Before responding, the agent may say
+        what it's waiting for the user to do, in messages passed to `waiting`."""
         if not cls.available():
             return {}
         path = cls.path()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            # Applies to each message, so the agent can wait longer for the user by saying what it's waiting for.
             connection.settimeout(cls.TIMEOUT)
             try:
                 connection.connect(path)
@@ -143,11 +148,14 @@ class CredentialAgent(object):
                 return {}
             except OSError:
                 return {}
-            if waiting:
-                sys.stderr.write(waiting)
             try:
                 connection.sendall(cls.encode(dict(fields, version=cls.VERSION)))
-                return cls.decode(cls.receive(connection, whole=True))
+                for message in cls.messages(connection):
+                    if 'waiting' not in message:
+                        return message
+                    if waiting:
+                        waiting(message)
+                return {}
             except socket.timeout:
                 return dict(error='timed out')
             except OSError as error:
@@ -164,15 +172,25 @@ class CredentialAgent(object):
 
     @classmethod
     def get(cls, url: str) -> tuple[str, str] | None:
-        response = cls.request(
-            waiting='Asking the Mac you connected from for your {} credentials. Approve the request there '
-                    'with Touch ID, or by touching your security key.\n'.format(urlparse(url).netloc or url),
-            action='get', url=url, remote=cls.remote(),
-        )
+        spinners: list[Terminal.Spinner] = []
+
+        def waiting(message: dict[str, str]) -> None:
+            # A new message means the last way of asking is over, as when no security key was touched in time.
+            if spinners:
+                spinners[-1].stop(succeeded=False)
+            spinners.append(Terminal.Spinner(message['waiting']))
+            spinners[-1].start()
+
+        response: dict[str, str] = {}
+        try:
+            response = cls.request(waiting, action='get', url=url, remote=cls.remote())
+        finally:
+            if spinners:
+                spinners[-1].stop(succeeded=bool(response.get('password')))
         if response.get('username') and response.get('password'):
             return response['username'], response['password']
         if response.get('error') and response['error'] != 'not found':
-            sys.stderr.write("The Mac you connected from didn't send credentials: {}\n".format(response['error']))
+            sys.stderr.write("{} didn't send credentials: {}\n".format(response.get('host') or 'The Mac you connected from', response['error']))
         return None
 
     @classmethod
@@ -182,7 +200,22 @@ class CredentialAgent(object):
         return 'send your {} credentials over SSH to {}'.format(urlparse(url).netloc, remote)
 
     @classmethod
-    def handle(cls, request: dict[str, str], store: ProtectedKeychainStore) -> dict[str, str]:
+    def host(cls) -> str:
+        return socket.gethostname()
+
+    @classmethod
+    def waiting(cls, url: str, method: str) -> str:
+        """What the remote machine shows while this Mac waits for the user to unlock their credentials `method`."""
+        template = {
+            ProtectedKeychainStore.SECURITY_KEY: 'Touch your security key on {host} to send your {service} credentials',
+            ProtectedKeychainStore.BIOMETRY: 'Approve sending your {service} credentials with Touch ID on {host}',
+        }.get(method, 'Approve sending your {service} credentials on {host}, with your password or Apple Watch')
+        return template.format(host=cls.host(), service=urlparse(url).netloc)
+
+    @classmethod
+    def handle(
+        cls, request: dict[str, str], store: ProtectedKeychainStore, waiting: Callable[[str], None] = lambda message: None,
+    ) -> dict[str, str]:
         url = request.get('url', '')
         action = request.get('action')
         if not url.startswith(('https://', 'http://')) or action not in ('get', 'username'):
@@ -193,7 +226,10 @@ class CredentialAgent(object):
         if action == 'username':
             return dict(username=username)
         try:
-            key = store.read(url, username, prompt=cls.prompt(url, request.get('remote', '')))
+            key = store.read(
+                url, username, prompt=cls.prompt(url, request.get('remote', '')),
+                waiting=lambda method: waiting(cls.waiting(url, method)),
+            )
         except KeychainError as error:
             return dict(error='not approved' if error.needs_user else str(error))
         except SecurityKeyError as error:
@@ -205,9 +241,19 @@ class CredentialAgent(object):
     @classmethod
     def serve(cls, connection: socket.socket, store: Callable[[], ProtectedKeychainStore]) -> None:
         connection.settimeout(cls.TIMEOUT)
-        request = cls.decode(cls.receive(connection))
+
+        def send(message: dict[str, str]) -> None:
+            connection.sendall(cls.encode(dict(message, host=cls.host(), version=cls.VERSION)))
+
+        def waiting(message: str) -> None:
+            try:
+                send(dict(waiting=message))
+            except OSError:  # The remote machine stopped waiting, but the user may still approve.
+                pass
+
+        request = next(cls.messages(connection), {})
         try:
-            response = cls.handle(request, store())
+            response = cls.handle(request, store(), waiting)
         except Exception as error:  # Including SecurityKeyError when this Mac can't use the protected store.
             response = dict(error=str(error) or type(error).__name__)
         # A record of what was asked for, and whether it was sent. Never the key.
@@ -215,7 +261,7 @@ class CredentialAgent(object):
             time.strftime('%Y-%m-%d %H:%M:%S'), request.get('action'), request.get('url'),
             request.get('remote', 'a remote machine'), response.get('error', 'sent'),
         ))
-        connection.sendall(cls.encode(dict(response, version=cls.VERSION)))
+        send(response)
 
     @classmethod
     def serve_launchd(cls, store: Callable[[], ProtectedKeychainStore]) -> None:

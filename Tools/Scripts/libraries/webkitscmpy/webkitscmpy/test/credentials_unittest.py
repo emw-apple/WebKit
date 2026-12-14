@@ -70,3 +70,33 @@ class TestCredentials(testing.PathTestCase):
             self.assertEqual(0, program.main(args=('credentials', '--remove-security-keys'), path=self.path))
         remove.assert_called_once_with()
         self.assertEqual(captured.stdout.getvalue(), 'Security keys can no longer unlock your credentials\n')
+
+    def test_serve(self):
+        with OutputCapture(), patch('webkitcorepy.serve_credential_agent') as serve:
+            self.assertEqual(0, program.main(args=('credentials', '--serve'), path=self.path))
+        serve.assert_called_once_with()
+
+    def test_install_agent(self):
+        with OutputCapture() as captured, patch('sys.platform', 'darwin'), \
+                patch('webkitcorepy.credential_agent.CredentialAgent.install') as install:
+            self.assertEqual(0, program.main(args=('credentials', '--install-agent'), path=self.path))
+        program_arguments = install.call_args[0][0]
+        self.assertEqual(['credentials', '--serve'], program_arguments[-2:])
+        self.assertIn(
+            'RemoteForward /tmp/webkit-credential-agent-%r.sock %d/Library/Caches/org.webkit.credential-agent.sock\n',
+            captured.stdout.getvalue(),
+        )
+
+    def test_install_agent_not_macos(self):
+        with OutputCapture() as captured, patch('sys.platform', 'linux'), \
+                patch('webkitcorepy.credential_agent.CredentialAgent.install') as install:
+            self.assertEqual(1, program.main(args=('credentials', '--install-agent'), path=self.path))
+        install.assert_not_called()
+        self.assertEqual(captured.stderr.getvalue(), 'Lending credentials to machines you SSH into needs macOS\n')
+
+    def test_uninstall_agent(self):
+        with OutputCapture() as captured, patch('sys.platform', 'darwin'), \
+                patch('webkitcorepy.credential_agent.CredentialAgent.uninstall') as uninstall:
+            self.assertEqual(0, program.main(args=('credentials', '--uninstall-agent'), path=self.path))
+        uninstall.assert_called_once_with()
+        self.assertEqual(captured.stdout.getvalue(), 'Machines you SSH into can no longer ask for your credentials\n')
